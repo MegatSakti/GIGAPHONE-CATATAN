@@ -16,6 +16,7 @@ const TRANSACTION_TYPES = [
   "Top Up OVO",
   "Paket Data",
   "Tarik Tunai",
+  "Suntik Dana",
   "Belanja Kebutuhan",
   "Transfer Bank",
   "Setor Tunai"
@@ -213,6 +214,12 @@ function refreshTransactionAccountOptions() {
   const selected = el.accountInput.value;
   const type = el.typeInput.value;
   el.accountInput.disabled = false;
+  if (type === "Suntik Dana") {
+    const accounts = state.accounts.filter((account) => ["cash", "seabank"].includes(account.id));
+    el.accountInput.innerHTML = accounts.map((account) => `<option value="${account.id}">${account.name}</option>`).join("");
+    if (accounts.some((account) => account.id === selected)) el.accountInput.value = selected;
+    return;
+  }
   if (isFeeTopUp(type)) {
     const accounts = state.accounts.filter((account) => ["seabank", "bca"].includes(account.id));
     const editingAccountId = el.transactionId.value
@@ -442,11 +449,14 @@ function saveTransaction(event) {
   const isExpense = type === "Belanja Kebutuhan";
   const isCashDeposit = type === "Setor Tunai";
   const isBankTransfer = type === "Transfer Bank";
+  const isCapitalInjection = type === "Suntik Dana";
   const isPawn = type === "Gadai HP";
   const providerFee = isFeeTopUpTransaction ? getDefaultTopUpFee(type) : 0;
   const customerFee = isFeeTopUpTransaction ? sellRaw : 0;
   const moneyIn = isExpense || isPawn
     ? 0
+    : isCapitalInjection
+      ? cost
     : isCashWithdraw
       ? cost + sellRaw
       : isCashDeposit
@@ -456,13 +466,15 @@ function saveTransaction(event) {
           : sellRaw;
   const selectedAccountId = el.accountInput.value;
   const cashId = state.accounts.find((account) => account.id === "cash")?.id || "cash";
-  const sourceAccountId = isCashWithdraw || isCashDeposit ? cashId : selectedAccountId;
-  const destinationAccountId = isCashWithdraw || isCashDeposit
+  const sourceAccountId = isCapitalInjection ? null : isCashWithdraw || isCashDeposit ? cashId : selectedAccountId;
+  const destinationAccountId = isCapitalInjection || isCashWithdraw || isCashDeposit
     ? selectedAccountId
     : isTopUpTransaction || isBankTransfer
       ? cashId
       : selectedAccountId;
-  const movements = isFeeTopUpTransaction
+  const movements = isCapitalInjection
+    ? [{ accountId: destinationAccountId, amount: cost }]
+    : isFeeTopUpTransaction
     ? [{ accountId: sourceAccountId, amount: -(cost + providerFee) }, { accountId: destinationAccountId, amount: cost + customerFee }]
     : isTopUpTransaction
       ? [{ accountId: sourceAccountId, amount: -cost }, { accountId: destinationAccountId, amount: sellRaw }]
@@ -593,6 +605,9 @@ function getTransactionMoneyFlow(transaction) {
 
   if (transaction.type === "Belanja Kebutuhan") {
     sourceAccountId = accountId;
+  } else if (transaction.type === "Suntik Dana") {
+    destinationAccountId = transaction.destinationAccountId || accountId;
+    destinationLabel = "Tujuan suntik dana";
   } else if (transaction.type === "Gadai HP") {
     if (transaction.pawnAction === "redeem") {
       destinationAccountId = transaction.destinationAccountId || accountId;
@@ -627,7 +642,7 @@ function getTransactionMoneyFlow(transaction) {
 }
 
 function getTransactionWarning(transaction) {
-  const excludedTypes = new Set(["Belanja Kebutuhan", "Gadai HP", "Setor Tunai", "Tarik Tunai", "Top Up DANA", "Top Up GoPay"]);
+  const excludedTypes = new Set(["Belanja Kebutuhan", "Gadai HP", "Setor Tunai", "Tarik Tunai", "Suntik Dana", "Top Up DANA", "Top Up GoPay"]);
   if (excludedTypes.has(transaction.type)) return null;
 
   const profit = (Number(transaction.sell) || 0) - (Number(transaction.cost) || 0);
@@ -647,6 +662,14 @@ function getTransactionWarning(transaction) {
 }
 
 function validateTransactionInput(transaction) {
+  if (transaction.type === "Suntik Dana" &&
+      (!/\d/.test(String(el.costInput.value || "")) || Number(transaction.cost) <= 0)) {
+    el.transactionValidationMessage.textContent = "Nominal suntik dana harus lebih dari Rp0.";
+    el.transactionValidationMessage.hidden = false;
+    el.costInput.focus();
+    return false;
+  }
+
   if (isFeeTopUp(transaction.type) &&
       (!Number.isFinite(Number(transaction.providerFee)) || Number(transaction.providerFee) < 0 ||
         !/\d/.test(String(el.sellInput.value || "")))) {
@@ -656,7 +679,7 @@ function validateTransactionInput(transaction) {
     return false;
   }
 
-  const excludedPriceTypes = new Set(["Belanja Kebutuhan", "Gadai HP", "Setor Tunai", "Tarik Tunai", "Top Up DANA", "Top Up GoPay"]);
+  const excludedPriceTypes = new Set(["Belanja Kebutuhan", "Gadai HP", "Setor Tunai", "Tarik Tunai", "Suntik Dana", "Top Up DANA", "Top Up GoPay"]);
   const requiresPrice = !excludedPriceTypes.has(transaction.type) && !isHpServiceType(transaction.type);
   const rawPrice = transaction.pawnAction === "redeem" ? el.redemptionAmountInput.value : el.sellInput.value;
   const hasValidPrice = /\d/.test(String(rawPrice || "")) && Number(transaction.sell) > 0;
@@ -697,6 +720,7 @@ function confirmTransactionBeforeSave(transaction) {
   const isPawnNew = transaction.type === "Gadai HP" && transaction.pawnAction !== "redeem";
   const isHpService = isHpServiceType(transaction.type);
   const isCashWithdraw = transaction.type === "Tarik Tunai";
+  const isCapitalInjection = transaction.type === "Suntik Dana";
   const isProviderTopUp = isFeeTopUp(transaction.type);
   const movementTotals = getMovementTotals(transaction);
   const nominalOut = isHpService || isPawnNew || isExpense
@@ -705,8 +729,8 @@ function confirmTransactionBeforeSave(transaction) {
   const nominalIn = movementTotals.in;
 
   el.confirmTransactionType.textContent = transaction.pawnAction === "redeem" ? "Tebus Gadai HP" : transaction.type;
-  el.confirmTransactionCost.textContent = `${isPawnNew ? "Nominal gadai" : "Modal / nominal keluar"}: ${money(nominalOut)}`;
-  el.confirmTransactionSell.textContent = `Harga jual / uang masuk: ${money(nominalIn)}`;
+  el.confirmTransactionCost.textContent = `${isCapitalInjection ? "Nominal suntik dana" : isPawnNew ? "Nominal gadai" : "Modal / nominal keluar"}: ${money(isCapitalInjection ? transaction.cost : nominalOut)}`;
+  el.confirmTransactionSell.textContent = `${isCapitalInjection ? "Dana masuk" : "Harga jual / uang masuk"}: ${money(nominalIn)}`;
   el.confirmTransactionProfit.textContent = `Profit: ${money(getProfit(transaction))}`;
   el.confirmTransactionMoneyFlow.replaceChildren();
   [flow.source, flow.destination].filter(Boolean).forEach((line) => {
@@ -934,10 +958,11 @@ function updateTransactionFormLabels() {
   const isFeeTopUpTransaction = isFeeTopUp(type);
   const isExpense = type === "Belanja Kebutuhan";
   const isCashDeposit = type === "Setor Tunai";
+  const isCapitalInjection = type === "Suntik Dana";
   const isBankTransfer = type === "Transfer Bank";
   const isPawn = type === "Gadai HP";
   const isPawnRedemption = isPawn && el.transactionForm.dataset.pawnMode === "redeem";
-  const hideSell = isExpense || isCashDeposit || isPawn;
+  const hideSell = isExpense || isCashDeposit || isCapitalInjection || isPawn;
   if (!el.transactionId.value) {
     el.formTitle.textContent = isCashDeposit || isBankTransfer ? "Transaksi Bank" : isHpService ? "Transaksi HP & Service" : "Tambah Transaksi";
   }
@@ -969,9 +994,9 @@ function updateTransactionFormLabels() {
     button.classList.toggle("active", selected);
     button.setAttribute("aria-selected", String(selected));
   });
-  el.costField.textContent = isPawn ? "Nominal Gadai" : isExpense ? "Nominal Belanja" : isCashWithdraw ? "Nominal Tarik Tunai" : isCashDeposit ? "Nominal Setor Tunai" : isFeeTopUpTransaction ? "Nominal Top Up" : isBankTransfer ? "Modal / Nominal Keluar" : isHpService ? "Modal" : isTopUpTransaction ? "Modal (keluar bank)" : "Modal / Nominal Keluar";
+  el.costField.textContent = isPawn ? "Nominal Gadai" : isExpense ? "Nominal Belanja" : isCashWithdraw ? "Nominal Tarik Tunai" : isCashDeposit ? "Nominal Setor Tunai" : isCapitalInjection ? "Nominal Suntik Dana" : isFeeTopUpTransaction ? "Nominal Top Up" : isBankTransfer ? "Modal / Nominal Keluar" : isHpService ? "Modal" : isTopUpTransaction ? "Modal (keluar bank)" : "Modal / Nominal Keluar";
   el.sellField.textContent = isPawn ? "Profit Gadai HP (Rp0)" : isExpense ? "Uang Masuk" : isCashWithdraw ? "Fee/Admin" : isFeeTopUpTransaction ? "Fee pelanggan (menambah Cash)" : isCashDeposit ? "Uang Masuk Bank" : isHpService || isBankTransfer ? "Harga Jual / Fee" : isTopUpTransaction ? "Harga Jual (masuk Cash)" : "Harga Jual / Fee";
-  el.accountFieldLabel.textContent = isPawnRedemption ? "Akun Penerima Uang" : isHpService ? "Metode Pembayaran" : isFeeTopUpTransaction || isTopUpTransaction || isBankTransfer ? "Sumber Dana Bank" : isCashDeposit ? "Akun Bank Tujuan" : isCashWithdraw ? "Akun Bank Penerima" : isExpense ? "Akun Pembayaran" : isPawn ? "Akun Sumber Dana" : "Akun";
+  el.accountFieldLabel.textContent = isPawnRedemption ? "Akun Penerima Uang" : isHpService ? "Metode Pembayaran" : isCapitalInjection ? "Akun Tujuan" : isFeeTopUpTransaction || isTopUpTransaction || isBankTransfer ? "Sumber Dana Bank" : isCashDeposit ? "Akun Bank Tujuan" : isCashWithdraw ? "Akun Bank Penerima" : isExpense ? "Akun Pembayaran" : isPawn ? "Akun Sumber Dana" : "Akun";
   el.adminFeeNotice.hidden = true;
   el.sellInput.placeholder = isCashWithdraw || isFeeTopUpTransaction ? "Contoh: Rp1.000" : "Rp0";
   const sellLabel = el.sellInput.closest("label");
@@ -997,11 +1022,12 @@ function renderPreview() {
   const isCashWithdraw = el.typeInput.value === "Tarik Tunai";
   const isExpense = el.typeInput.value === "Belanja Kebutuhan";
   const isCashDeposit = el.typeInput.value === "Setor Tunai";
+  const isCapitalInjection = el.typeInput.value === "Suntik Dana";
   const isFeeTopUpTransaction = isFeeTopUp(el.typeInput.value);
   const isPawn = el.typeInput.value === "Gadai HP";
-  const outgoing = isFeeTopUpTransaction ? cost + getDefaultTopUpFee(el.typeInput.value) : cost;
-  const incoming = isExpense || isPawn ? 0 : isCashWithdraw ? cost + sell : isCashDeposit ? cost : isFeeTopUpTransaction ? cost + sell : sell;
-  const profit = isExpense || isCashDeposit || isPawn ? 0 : isCashWithdraw ? sell : isFeeTopUpTransaction ? sell : sell - cost;
+  const outgoing = isCapitalInjection ? 0 : isFeeTopUpTransaction ? cost + getDefaultTopUpFee(el.typeInput.value) : cost;
+  const incoming = isExpense || isPawn ? 0 : isCapitalInjection || isCashDeposit ? cost : isCashWithdraw ? cost + sell : isFeeTopUpTransaction ? cost + sell : sell;
+  const profit = isExpense || isCashDeposit || isCapitalInjection || isPawn ? 0 : isCashWithdraw ? sell : isFeeTopUpTransaction ? sell : sell - cost;
   el.previewOut.textContent = money(outgoing);
   el.previewIn.textContent = money(incoming);
   el.previewProfit.textContent = money(profit);
@@ -1379,6 +1405,7 @@ function getQuickActionIcon(type) {
     "Top Up OVO": { label: "OVO", className: "logo-ovo" },
     "Paket Data": { label: "DATA", className: "logo-data" },
     "Tarik Tunai": { label: "CASH", className: "logo-cash" },
+    "Suntik Dana": { label: "MODAL", className: "logo-bank" },
     "Belanja Kebutuhan": { label: "BELANJA", className: "logo-expense" },
     "Transfer Bank": { label: "BANK", className: "logo-bank" },
     "Setor Tunai": { label: "SETOR", className: "logo-cash" }
@@ -1450,6 +1477,7 @@ function getSortedTransactions() {
 }
 
 function getProfit(transaction) {
+  if (transaction.type === "Suntik Dana") return 0;
   if (isFeeTopUp(transaction.type)) {
     return getCustomerTopUpFee(transaction);
   }
@@ -1519,6 +1547,13 @@ function getAccountMovements(transaction) {
       { accountId: "cash", amount: -nominal },
       ...(bankAccountId ? [{ accountId: bankAccountId, amount: nominal }] : [])
     ];
+  }
+
+  if (transaction.type === "Suntik Dana") {
+    const destinationAccountId = transaction.destinationAccountId || transaction.accountId;
+    return destinationAccountId
+      ? [{ accountId: destinationAccountId, amount: Number(transaction.cost) || 0 }]
+      : [];
   }
 
   if (isFeeTopUp(transaction.type)) {
