@@ -1,9 +1,9 @@
-const CACHE_NAME = "gigaphone-finance-v34-hide-duplicate-hp-list";
+const CACHE_NAME = "gigaphone-finance-v35-suntik-dana";
 const ASSETS = [
   "./",
   "./index.html",
   "./style.css",
-  "./app.js?v=20261127-hide-duplicate-hp-list",
+  "./app.js?v=20261212-suntik-dana",
   "./manifest.json",
   "./icon-192.png",
   "./assets/account-logos/cash.svg",
