@@ -13,15 +13,42 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app-shell">
+  <section class="auth-screen" id="authScreen" aria-labelledby="authTitle" hidden>
+    <div class="auth-card">
+      <p class="eyebrow">Counter HP</p>
+      <h1 id="authTitle">GigaPhone Finance</h1>
+      <p class="help-text">Masuk untuk mengakses data keuangan Anda dari perangkat mana pun.</p>
+      <form id="authForm">
+        <label>
+          <span>Email</span>
+          <input id="authEmailInput" type="email" autocomplete="username" required>
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="authPasswordInput" type="password" autocomplete="current-password" required>
+        </label>
+        <p class="auth-message" id="authMessage" role="status" aria-live="polite" hidden></p>
+        <button class="primary-button" id="authSubmitButton" type="submit">Masuk</button>
+        <button class="auth-mode-button" id="authModeToggle" type="button">Belum punya akun? Buat akun</button>
+      </form>
+    </div>
+  </section>
+
+  <div class="app-shell" id="appShell" hidden>
     <header class="topbar">
       <div>
         <p class="eyebrow">Counter HP</p>
         <h1>GigaPhone Finance</h1>
       </div>
-      <button class="icon-button" id="installButton" type="button" hidden title="Install aplikasi">
-        <span>+</span>
-      </button>
+      <div class="topbar-actions">
+        <span class="auth-user-email" id="authUserEmail"></span>
+        <span class="sync-status" id="syncStatus" role="status" aria-live="polite"></span>
+        <button class="text-button" id="retrySaveButton" type="button" hidden>Ulangi Simpan</button>
+        <button class="secondary-button logout-button" id="logoutButton" type="button">Keluar</button>
+        <button class="icon-button" id="installButton" type="button" hidden title="Install aplikasi">
+          <span>+</span>
+        </button>
+      </div>
     </header>
 
     <aside class="daily-rollover-notice" id="dailyRolloverNotice" role="status" aria-live="polite" hidden>
@@ -298,7 +325,7 @@
             <label class="secondary-button" for="importInput">Import Backup</label>
             <input id="importInput" type="file" accept="application/json,.json" hidden>
           </div>
-          <p class="help-text">Backup berisi transaksi dan konfigurasi saldo awal akun dari localStorage.</p>
+          <p class="help-text">Backup berisi transaksi, saldo akun, saldo awal harian, dan catatan Dashboard.</p>
         </div>
       </section>
     </main>
@@ -350,6 +377,8 @@
     <div class="empty-state">Belum ada data.</div>
   </template>
 
-  <script src="app.js?v=20261212-suntik-dana"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="supabase-config.js?v=20261212-supabase-auth"></script>
+  <script src="app.js?v=20261212-supabase-auth"></script>
 </body>
 </html>

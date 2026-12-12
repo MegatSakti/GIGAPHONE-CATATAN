@@ -1,9 +1,10 @@
-const CACHE_NAME = "gigaphone-finance-v35-suntik-dana";
+const CACHE_NAME = "gigaphone-finance-v36-supabase-auth";
 const ASSETS = [
   "./",
   "./index.html",
   "./style.css",
-  "./app.js?v=20261212-suntik-dana",
+  "./supabase-config.js?v=20261212-supabase-auth",
+  "./app.js?v=20261212-supabase-auth",
   "./manifest.json",
   "./icon-192.png",
   "./assets/account-logos/cash.svg",

@@ -1,4 +1,3 @@
-const STORAGE_KEY = "gigaphone-finance-v1";
 const LAST_OBSERVED_DATE_KEY = "gigaphone-finance-last-observed-date";
 const DAILY_REMINDER_DATE_KEY = "gigaphone-finance-daily-reminder-date";
 const DISMISSED_DAILY_REMINDER_DATE_KEY = "gigaphone-finance-dismissed-daily-reminder-date";
@@ -36,8 +35,15 @@ const ACCOUNT_DEFAULTS = [
   { id: "bca", name: "BCA", openingBalance: 0 }
 ];
 
-let state = loadState();
+let state = createInitialState();
 let deferredInstallPrompt = null;
+let supabaseClient = null;
+let currentUser = null;
+let saveQueue = Promise.resolve(true);
+let saveVersion = 0;
+let hasUnsavedChanges = false;
+let authMode = "signin";
+let rolloverInterval = null;
 
 const rupiah = new Intl.NumberFormat("id-ID", {
   style: "currency",
@@ -46,6 +52,18 @@ const rupiah = new Intl.NumberFormat("id-ID", {
 });
 
 const el = {
+  authScreen: document.querySelector("#authScreen"),
+  authForm: document.querySelector("#authForm"),
+  authEmailInput: document.querySelector("#authEmailInput"),
+  authPasswordInput: document.querySelector("#authPasswordInput"),
+  authSubmitButton: document.querySelector("#authSubmitButton"),
+  authModeToggle: document.querySelector("#authModeToggle"),
+  authMessage: document.querySelector("#authMessage"),
+  appShell: document.querySelector("#appShell"),
+  authUserEmail: document.querySelector("#authUserEmail"),
+  logoutButton: document.querySelector("#logoutButton"),
+  syncStatus: document.querySelector("#syncStatus"),
+  retrySaveButton: document.querySelector("#retrySaveButton"),
   totalBalance: document.querySelector("#totalBalance"),
   todayProfit: document.querySelector("#todayProfit"),
   todayCount: document.querySelector("#todayCount"),
@@ -137,47 +155,186 @@ let pendingTransaction = null;
 init();
 
 function init() {
-  ensureAccountDefaults();
-  populateSelects();
+  el.authScreen.hidden = false;
   bindEvents();
-  render();
-  checkDateRollover();
-  window.setInterval(checkDateRollover, 60_000);
-  window.addEventListener("pageshow", checkDateRollover);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") checkDateRollover();
-  });
+  bindAuthEvents();
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("service-worker.js");
   }
+  void initializeSupabase();
 }
 
-function loadState() {
-  const fallback = {
-    accounts: ACCOUNT_DEFAULTS,
+function createInitialState() {
+  return {
+    accounts: ACCOUNT_DEFAULTS.map((account) => ({ ...account })),
     transactions: [],
     dailyBalances: {},
     dashboardNote: ""
   };
+}
 
-  try {
-    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (!stored || !Array.isArray(stored.transactions)) return fallback;
-    return {
-      ...stored,
-      accounts: Array.isArray(stored.accounts) ? stored.accounts : ACCOUNT_DEFAULTS,
-      transactions: stored.transactions,
-      dailyBalances: stored.dailyBalances || {},
-      dashboardNote: typeof stored.dashboardNote === "string" ? stored.dashboardNote : ""
-    };
-  } catch {
-    return fallback;
-  }
+function normalizeState(savedState) {
+  const stored = savedState && typeof savedState === "object" ? savedState : {};
+  return {
+    ...stored,
+    accounts: Array.isArray(stored.accounts) ? stored.accounts : createInitialState().accounts,
+    transactions: Array.isArray(stored.transactions) ? stored.transactions : [],
+    dailyBalances: stored.dailyBalances && typeof stored.dailyBalances === "object" && !Array.isArray(stored.dailyBalances)
+      ? stored.dailyBalances
+      : {},
+    dashboardNote: typeof stored.dashboardNote === "string" ? stored.dashboardNote : ""
+  };
 }
 
 function saveState() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if (!supabaseClient || !currentUser) {
+    setSyncStatus("Tidak ada sesi login; perubahan belum tersimpan.", true);
+    return Promise.resolve(false);
+  }
+
+  const snapshot = structuredClone(state);
+  const userId = currentUser.id;
+  const version = ++saveVersion;
+  hasUnsavedChanges = true;
+  el.retrySaveButton.hidden = true;
+  setSyncStatus("Menyimpan ke Supabase...");
+
+  const write = saveQueue.then(async () => {
+    const { error } = await supabaseClient
+      .from("app_state")
+      .upsert({
+        user_id: userId,
+        state: snapshot,
+        updated_at: new Date().toISOString()
+      }, { onConflict: "user_id" });
+    if (error) throw error;
+  });
+
+  saveQueue = write.then(
+    () => {
+      if (version === saveVersion) {
+        hasUnsavedChanges = false;
+        el.retrySaveButton.hidden = true;
+        setSyncStatus("Tersimpan di Supabase.");
+      }
+      return true;
+    },
+    (error) => {
+      console.error("Gagal menyimpan state ke Supabase.", error);
+      if (version === saveVersion) {
+        hasUnsavedChanges = true;
+        el.retrySaveButton.hidden = false;
+        setSyncStatus(`Gagal menyimpan: ${error.message || "Kesalahan koneksi Supabase."}`, true);
+      }
+      return false;
+    }
+  );
+  return saveQueue;
+}
+
+function setSyncStatus(message, isError = false) {
+  el.syncStatus.textContent = message;
+  el.syncStatus.classList.toggle("sync-error", isError);
+}
+
+async function initializeSupabase() {
+  try {
+    const config = window.GIGAPHONE_SUPABASE_CONFIG;
+    if (!window.supabase?.createClient || !config?.url || !config?.publishableKey) {
+      showAuthMessage("Konfigurasi Supabase belum tersedia.", true);
+      return;
+    }
+
+    supabaseClient = window.supabase.createClient(config.url, config.publishableKey);
+    supabaseClient.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        currentUser = null;
+        state = createInitialState();
+        saveVersion += 1;
+        hasUnsavedChanges = false;
+        el.appShell.hidden = true;
+        el.authScreen.hidden = false;
+        el.authUserEmail.textContent = "";
+        el.authMessage.hidden = true;
+        setSyncStatus("");
+      }
+    });
+
+    const { data, error } = await supabaseClient.auth.getSession();
+    if (error) throw error;
+
+    if (data.session) {
+      await loadUserState(data.session.user);
+    } else {
+      el.authScreen.hidden = false;
+    }
+  } catch (error) {
+    el.authScreen.hidden = false;
+    showAuthMessage(`Koneksi Supabase gagal: ${error.message}`, true);
+  }
+}
+
+async function loadUserState(user) {
+  el.authMessage.hidden = true;
+  el.authScreen.hidden = true;
+  el.appShell.hidden = true;
+  setSyncStatus("Memuat data...");
+
+  try {
+    const loadedState = await loadOrCreateUserState(user.id);
+    currentUser = user;
+    state = normalizeState(loadedState);
+    ensureAccountDefaults();
+    saveVersion += 1;
+    hasUnsavedChanges = false;
+    populateSelects();
+    render();
+    el.authUserEmail.textContent = user.email || "";
+    el.appShell.hidden = false;
+    setSyncStatus("Tersimpan di Supabase.");
+    checkDateRollover();
+    if (rolloverInterval === null) {
+      rolloverInterval = window.setInterval(checkDateRollover, 60_000);
+      window.addEventListener("pageshow", checkDateRollover);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") checkDateRollover();
+      });
+    }
+  } catch (error) {
+    currentUser = null;
+    el.authScreen.hidden = false;
+    showAuthMessage(`Gagal memuat data Supabase: ${error.message}`, true);
+    setSyncStatus("");
+  }
+}
+
+async function loadOrCreateUserState(userId) {
+  const { data, error } = await supabaseClient
+    .from("app_state")
+    .select("state")
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  if (data) return data.state;
+
+  const initialState = createInitialState();
+  const { data: inserted, error: insertError } = await supabaseClient
+    .from("app_state")
+    .insert({ user_id: userId, state: initialState })
+    .select("state")
+    .single();
+  if (!insertError) return inserted.state;
+  if (insertError.code !== "23505") throw insertError;
+
+  const { data: existing, error: reloadError } = await supabaseClient
+    .from("app_state")
+    .select("state")
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (reloadError) throw reloadError;
+  if (!existing) throw insertError;
+  return existing.state;
 }
 
 function ensureAccountDefaults() {
@@ -195,7 +352,6 @@ function ensureAccountDefaults() {
   if (mandiri?.openingBalance === 500000 && !hasMandiriMovements) {
     mandiri.openingBalance = 0;
   }
-  saveState();
 }
 
 function populateSelects() {
@@ -378,6 +534,83 @@ function bindEvents() {
     deferredInstallPrompt = null;
     el.installButton.hidden = true;
   });
+  el.retrySaveButton.addEventListener("click", saveState);
+}
+
+function bindAuthEvents() {
+  el.authForm.addEventListener("submit", handleAuthSubmit);
+  el.authModeToggle.addEventListener("click", () => {
+    authMode = authMode === "signin" ? "signup" : "signin";
+    el.authSubmitButton.textContent = authMode === "signin" ? "Masuk" : "Buat Akun";
+    el.authModeToggle.textContent = authMode === "signin"
+      ? "Belum punya akun? Buat akun"
+      : "Sudah punya akun? Masuk";
+    el.authPasswordInput.autocomplete = authMode === "signin" ? "current-password" : "new-password";
+    el.authMessage.hidden = true;
+  });
+  el.logoutButton.addEventListener("click", handleLogout);
+}
+
+async function handleAuthSubmit(event) {
+  event.preventDefault();
+  if (!supabaseClient) {
+    showAuthMessage("Koneksi Supabase belum siap. Muat ulang halaman dan coba lagi.", true);
+    return;
+  }
+
+  const email = el.authEmailInput.value.trim();
+  const password = el.authPasswordInput.value;
+  el.authSubmitButton.disabled = true;
+  showAuthMessage(authMode === "signin" ? "Sedang masuk..." : "Sedang membuat akun...");
+
+  try {
+    const result = authMode === "signin"
+      ? await supabaseClient.auth.signInWithPassword({ email, password })
+      : await supabaseClient.auth.signUp({
+        email,
+        password,
+        options: { emailRedirectTo: window.location.href.split("?")[0] }
+      });
+    if (result.error) throw result.error;
+
+    if (result.data.session) {
+      await loadUserState(result.data.user);
+    } else {
+      showAuthMessage("Akun dibuat. Periksa email untuk konfirmasi, lalu masuk.");
+    }
+  } catch (error) {
+    showAuthMessage(error.message || "Autentikasi gagal. Coba lagi.", true);
+  } finally {
+    el.authSubmitButton.disabled = false;
+  }
+}
+
+async function handleLogout() {
+  if (hasUnsavedChanges) {
+    const saved = await saveQueue;
+    if (!saved) {
+      const shouldDiscard = confirm("Perubahan belum tersimpan ke Supabase. Tetap logout dan buang perubahan yang belum tersimpan?");
+      if (!shouldDiscard) {
+        setSyncStatus("Belum tersimpan. Perbaiki koneksi lalu pilih Ulangi Simpan.", true);
+        return;
+      }
+    }
+  }
+
+  const { error } = await supabaseClient.auth.signOut();
+  if (error) {
+    setSyncStatus(`Gagal logout: ${error.message}`, true);
+    return;
+  }
+  currentUser = null;
+  state = createInitialState();
+  hasUnsavedChanges = false;
+}
+
+function showAuthMessage(message, isError = false) {
+  el.authMessage.textContent = message;
+  el.authMessage.hidden = !message;
+  el.authMessage.classList.toggle("auth-message-error", isError);
 }
 
 function navigate(page) {
@@ -773,7 +1006,7 @@ function confirmTransactionBeforeSave(transaction) {
   el.transactionConfirmDialog.showModal();
 }
 
-function saveTransactionRecord(transaction) {
+async function saveTransactionRecord(transaction) {
   const index = state.transactions.findIndex((item) => item.id === transaction.id);
   if (index >= 0) {
     state.transactions[index] = transaction;
@@ -781,7 +1014,7 @@ function saveTransactionRecord(transaction) {
     state.transactions.push(transaction);
   }
 
-  saveState();
+  await saveState();
   resetForm();
   navigate("dashboard");
   render();
@@ -1299,7 +1532,7 @@ function renderDailyBalanceInputs() {
   }).join("");
 }
 
-function saveDailyBalances(event) {
+async function saveDailyBalances(event) {
   event.preventDefault();
   const date = el.dailyBalanceDate.value || todayISO();
   const balances = {};
@@ -1310,16 +1543,18 @@ function saveDailyBalances(event) {
 
   state.dailyBalances ||= {};
   state.dailyBalances[date] = balances;
-  saveState();
+  const saved = await saveState();
   render();
-  alert("Saldo awal harian berhasil disimpan.");
+  alert(saved
+    ? "Saldo awal harian berhasil disimpan."
+    : "Saldo awal harian belum tersimpan di Supabase. Periksa status sinkronisasi lalu coba simpan ulang.");
 }
 
-function saveDashboardNote(event) {
+async function saveDashboardNote(event) {
   event.preventDefault();
   state.dashboardNote = el.dashboardNoteInput.value;
-  saveState();
   renderDashboard();
+  await saveState();
 }
 
 function renderTransactionList(container, transactions, options = {}) {
@@ -1699,9 +1934,11 @@ async function importBackup(event) {
       dashboardNote: typeof imported.dashboardNote === "string" ? imported.dashboardNote : ""
     };
     ensureAccountDefaults();
-    saveState();
+    const saved = await saveState();
     render();
-    alert("Backup berhasil diimport.");
+    alert(saved
+      ? "Backup berhasil diimport ke Supabase."
+      : "Backup dimuat sementara, tetapi belum tersimpan di Supabase. Periksa status sinkronisasi lalu coba simpan ulang.");
   } catch (error) {
     alert(error.message || "Import backup gagal.");
   } finally {
