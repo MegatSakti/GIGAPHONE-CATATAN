@@ -46,6 +46,9 @@ let authMode = "signin";
 let rolloverInterval = null;
 let ensuredUserState = null;
 let activeStateLoad = null;
+let bridgeDeviceLoad = null;
+const LOCAL_STATE_PREFIX = "gigaphone-finance-state:";
+const LOCAL_PENDING_TRANSACTIONS_PREFIX = "gigaphone-finance-pending-transactions:";
 
 const rupiah = new Intl.NumberFormat("id-ID", {
   style: "currency",
@@ -64,6 +67,16 @@ const el = {
   appShell: document.querySelector("#appShell"),
   authUserEmail: document.querySelector("#authUserEmail"),
   logoutButton: document.querySelector("#logoutButton"),
+  bridgeBanner: document.querySelector("#bridgeBanner"),
+  bridgeFeeField: document.querySelector("#bridgeFeeField"),
+  bridgeFeeInput: document.querySelector("#bridgeFeeInput"),
+  bridgeCustomerTotal: document.querySelector("#bridgeCustomerTotal"),
+  bridgeSetupStatus: document.querySelector("#bridgeSetupStatus"),
+  bridgeCreateDeviceButton: document.querySelector("#bridgeCreateDeviceButton"),
+  bridgeTokenPanel: document.querySelector("#bridgeTokenPanel"),
+  bridgeTokenValue: document.querySelector("#bridgeTokenValue"),
+  bridgeCopyTokenButton: document.querySelector("#bridgeCopyTokenButton"),
+  bridgeDevices: document.querySelector("#bridgeDevices"),
   syncStatus: document.querySelector("#syncStatus"),
   retrySaveButton: document.querySelector("#retrySaveButton"),
   totalBalance: document.querySelector("#totalBalance"),
@@ -162,7 +175,15 @@ function init() {
   bindAuthEvents();
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("service-worker.js");
+    navigator.serviceWorker.register("service-worker.js").then((registration) => {
+      if (registration.waiting) registration.waiting.postMessage({ type: "SKIP_WAITING" });
+    });
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swReloaded) return;
+      swReloaded = true;
+      window.location.reload();
+    });
   }
   void initializeSupabase();
 }
@@ -172,7 +193,8 @@ function createInitialState() {
     accounts: ACCOUNT_DEFAULTS.map((account) => ({ ...account })),
     transactions: [],
     dailyBalances: {},
-    dashboardNote: ""
+    dashboardNote: "",
+    processedBridgeMutationIds: []
   };
 }
 
@@ -185,8 +207,95 @@ function normalizeState(savedState) {
     dailyBalances: stored.dailyBalances && typeof stored.dailyBalances === "object" && !Array.isArray(stored.dailyBalances)
       ? stored.dailyBalances
       : {},
-    dashboardNote: typeof stored.dashboardNote === "string" ? stored.dashboardNote : ""
+    dashboardNote: typeof stored.dashboardNote === "string" ? stored.dashboardNote : "",
+    processedBridgeMutationIds: Array.isArray(stored.processedBridgeMutationIds)
+      ? stored.processedBridgeMutationIds.filter((id) => typeof id === "string")
+      : []
   };
+}
+
+function getLocalStateKey(userId) {
+  return `${LOCAL_STATE_PREFIX}${userId}`;
+}
+
+function getCachedUserState(userId) {
+  try {
+    const cached = localStorage.getItem(getLocalStateKey(userId));
+    return cached ? normalizeState(JSON.parse(cached)) : null;
+  } catch (error) {
+    console.warn("Gagal membaca cache data lokal.", error);
+    return null;
+  }
+}
+
+function getPendingTransactions(userId) {
+  try {
+    const pending = localStorage.getItem(`${LOCAL_PENDING_TRANSACTIONS_PREFIX}${userId}`);
+    const parsed = pending ? JSON.parse(pending) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    console.warn("Gagal membaca transaksi pending.", error);
+    return [];
+  }
+}
+
+function mergePendingTransactions(baseState, pendingTransactions) {
+  const merged = normalizeState(baseState);
+  pendingTransactions.forEach((transaction) => {
+    if (!transaction?.id) return;
+    const index = merged.transactions.findIndex((item) => item.id === transaction.id);
+    if (index >= 0) merged.transactions[index] = transaction;
+    else merged.transactions.push(transaction);
+    if (transaction.bridgeMutationId) {
+      merged.processedBridgeMutationIds ||= [];
+      if (!merged.processedBridgeMutationIds.includes(transaction.bridgeMutationId)) {
+        merged.processedBridgeMutationIds.push(transaction.bridgeMutationId);
+      }
+    }
+  });
+  return merged;
+}
+
+function addPendingTransaction(userId, transaction) {
+  try {
+    const pending = getPendingTransactions(userId);
+    const index = pending.findIndex((item) => item.id === transaction.id);
+    if (index >= 0) pending[index] = transaction;
+    else pending.push(transaction);
+    localStorage.setItem(`${LOCAL_PENDING_TRANSACTIONS_PREFIX}${userId}`, JSON.stringify(pending));
+  } catch (error) {
+    console.warn("Gagal menyimpan transaksi pending.", error);
+  }
+}
+
+function removePendingTransaction(userId, transactionId) {
+  try {
+    const pending = getPendingTransactions(userId).filter((transaction) => transaction.id !== transactionId);
+    if (pending.length) {
+      localStorage.setItem(`${LOCAL_PENDING_TRANSACTIONS_PREFIX}${userId}`, JSON.stringify(pending));
+    } else {
+      localStorage.removeItem(`${LOCAL_PENDING_TRANSACTIONS_PREFIX}${userId}`);
+    }
+  } catch (error) {
+    console.warn("Gagal menghapus transaksi pending.", error);
+  }
+}
+
+function cloneState(value) {
+  if (typeof structuredClone === "function") return structuredClone(value);
+  return JSON.parse(JSON.stringify(value));
+}
+
+function createTransactionId() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  if (crypto?.getRandomValues) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `tx-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function saveState() {
@@ -195,7 +304,19 @@ function saveState() {
     return Promise.resolve(false);
   }
 
-  const snapshot = structuredClone(state);
+  let snapshot;
+  try {
+    snapshot = cloneState(state);
+  } catch (error) {
+    console.error("Gagal menyiapkan snapshot data.", error);
+    setSyncStatus("Gagal menyiapkan data lokal.", true);
+    return Promise.resolve(false);
+  }
+  try {
+    localStorage.setItem(getLocalStateKey(currentUser.id), JSON.stringify(snapshot));
+  } catch (error) {
+    console.warn("Gagal menyimpan cache data lokal.", error);
+  }
   const userId = currentUser.id;
   const version = ++saveVersion;
   hasUnsavedChanges = true;
@@ -203,13 +324,18 @@ function saveState() {
   setSyncStatus("Menyimpan ke Supabase...");
 
   const write = saveQueue.then(async () => {
-    const { error } = await supabaseClient
+    let timeoutId;
+    const timeout = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error("Koneksi Supabase timeout setelah 15 detik.")), 15_000);
+    });
+    const result = supabaseClient
       .from("app_state")
       .upsert({
         user_id: userId,
         state: snapshot,
         updated_at: new Date().toISOString()
       }, { onConflict: "user_id" });
+    const { error } = await Promise.race([result, timeout]).finally(() => clearTimeout(timeoutId));
     if (error) throw error;
   });
 
@@ -219,6 +345,11 @@ function saveState() {
         hasUnsavedChanges = false;
         el.retrySaveButton.hidden = true;
         setSyncStatus("Tersimpan di Supabase.");
+        try {
+          localStorage.removeItem(getLocalStateKey(userId));
+        } catch (error) {
+          console.warn("Gagal menghapus cache data lokal.", error);
+        }
       }
       return true;
     },
@@ -257,9 +388,13 @@ async function initializeSupabase() {
         hasUnsavedChanges = false;
         ensuredUserState = null;
         activeStateLoad = null;
+        bridgeDeviceLoad = null;
         el.appShell.hidden = true;
         el.authScreen.hidden = false;
         el.authUserEmail.textContent = "";
+        el.bridgeDevices.replaceChildren();
+        el.bridgeTokenPanel.hidden = true;
+        el.bridgeTokenValue.value = "";
         el.authMessage.hidden = true;
         setSyncStatus("");
       }
@@ -299,29 +434,59 @@ async function loadUserStateOnce(user) {
 
   try {
     const loadedState = await ensureUserState(user);
+    const cachedState = getCachedUserState(user.id);
+    const pendingTransactions = getPendingTransactions(user.id);
     currentUser = user;
-    state = normalizeState(loadedState);
+    state = mergePendingTransactions(cachedState || normalizeState(loadedState), pendingTransactions);
     ensureAccountDefaults();
     saveVersion += 1;
-    hasUnsavedChanges = false;
+    hasUnsavedChanges = Boolean(cachedState) || pendingTransactions.length > 0;
     populateSelects();
     render();
     el.authUserEmail.textContent = user.email || "";
     el.appShell.hidden = false;
-    setSyncStatus("Tersimpan di Supabase.");
+    setSyncStatus(hasUnsavedChanges ? "Ada perubahan belum tersinkron. Menyimpan ulang..." : "Tersimpan di Supabase.", hasUnsavedChanges);
+    if (hasUnsavedChanges) {
+      el.retrySaveButton.hidden = false;
+      void saveState();
+    }
+    handleBridgeDeepLink();
+    void loadBridgeDevices();
     checkDateRollover();
     if (rolloverInterval === null) {
       rolloverInterval = window.setInterval(checkDateRollover, 60_000);
       window.addEventListener("pageshow", checkDateRollover);
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") checkDateRollover();
+        if (document.visibilityState === "visible") {
+          checkDateRollover();
+          if (hasUnsavedChanges && currentUser) void saveState();
+        }
+      });
+      window.addEventListener("pageshow", () => {
+        if (hasUnsavedChanges && currentUser) void saveState();
       });
     }
   } catch (error) {
-    currentUser = null;
-    el.authScreen.hidden = false;
-    showAuthMessage(`Gagal memuat data Supabase: ${error.message}`, true);
-    setSyncStatus("");
+    const cachedState = getCachedUserState(user.id);
+    const pendingTransactions = getPendingTransactions(user.id);
+    if (cachedState || pendingTransactions.length) {
+      currentUser = user;
+      state = mergePendingTransactions(cachedState || createInitialState(), pendingTransactions);
+      ensureAccountDefaults();
+      populateSelects();
+      render();
+      el.authUserEmail.textContent = user.email || "";
+      el.appShell.hidden = false;
+      el.authScreen.hidden = true;
+      hasUnsavedChanges = true;
+      el.retrySaveButton.hidden = false;
+      setSyncStatus("Mode offline: data tetap tersimpan di perangkat.", true);
+    } else {
+      currentUser = null;
+      el.authScreen.hidden = false;
+      showAuthMessage(`Gagal memuat data Supabase: ${error.message}`, true);
+      setSyncStatus("");
+    }
   }
 }
 
@@ -337,6 +502,209 @@ function ensureUserState(user) {
   return initialization.promise;
 }
 
+function handleBridgeDeepLink() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("bridge") !== "1") return;
+
+  const mutationId = params.get("mutationId") || "";
+  const rawAmount = params.get("amount") || "";
+  const amount = Number(rawAmount);
+  const direction = params.get("direction");
+  const account = params.get("account");
+  const transactionAt = new Date(params.get("transactionAt") || "");
+  const description = (params.get("description") || "").trim().slice(0, 160);
+  const needsReview = params.get("review") === "1";
+  const valid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(mutationId) &&
+    /^\d+$/.test(rawAmount) && Number.isSafeInteger(amount) && amount > 0 &&
+    ["incoming", "outgoing"].includes(direction) &&
+    account === "seabank" &&
+    Number.isFinite(transactionAt.getTime());
+
+  resetForm();
+  navigate("transaction");
+  if (!valid) {
+    showBridgeBanner("Data mutasi Bridge tidak valid. Jangan simpan; periksa kembali notifikasi SeaBank.", true);
+    clearBridgeQuery();
+    return;
+  }
+
+  if (state.processedBridgeMutationIds.includes(mutationId) ||
+      state.transactions.some((transaction) => transaction.bridgeMutationId === mutationId)) {
+    showBridgeBanner("Mutasi ini sudah pernah dicatat dan tidak dapat diproses dua kali.", true);
+    clearBridgeQuery();
+    return;
+  }
+
+  let placeholder = [...el.typeInput.options].find((option) => option.value === "");
+  if (!placeholder) {
+    placeholder = new Option("Pilih jenis transaksi", "");
+    el.typeInput.add(placeholder, 0);
+  }
+  el.transactionForm.dataset.fixedType = "false";
+  el.transactionForm.dataset.bridgeMutationId = mutationId;
+  el.transactionForm.dataset.bridgeDirection = direction;
+  el.transactionForm.dataset.bridgeNeedsReview = String(needsReview);
+  el.typeInput.value = "";
+  el.costInput.value = formatAmount(amount);
+  el.dateInput.value = localDateValue(transactionAt);
+  el.descriptionInput.value = description;
+  el.bridgeFeeInput.value = "";
+  updateTransactionFormLabels();
+  el.accountInput.value = "seabank";
+
+  const directionLabel = direction === "incoming" ? "masuk" : "keluar";
+  showBridgeBanner(
+    `Mutasi SeaBank terdeteksi. Periksa transaksi dan masukkan fee customer. Arah mutasi: ${directionLabel}. Periksa jenis transaksi, nominal ${money(amount)}, keterangan, fee customer, dan sumber/penerimaan dana.${needsReview ? " Parser tidak yakin — Perlu Review." : ""}`,
+    needsReview
+  );
+}
+
+function showBridgeBanner(message, isError = false) {
+  el.bridgeBanner.textContent = message;
+  el.bridgeBanner.hidden = !message;
+  el.bridgeBanner.classList.toggle("bridge-notice-error", isError);
+}
+
+function updateBridgeCustomerTotal() {
+  const amount = parseAmount(el.costInput.value);
+  const fee = parseAmount(el.bridgeFeeInput.value);
+  el.bridgeCustomerTotal.textContent = money(amount + fee);
+}
+
+function localDateValue(date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function clearBridgeQuery() {
+  const url = new URL(window.location.href);
+  ["bridge", "mutationId", "amount", "direction", "account", "description", "transactionAt", "review"]
+    .forEach((key) => url.searchParams.delete(key));
+  window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+async function bridgeApiRequest(path, options = {}) {
+  const { data, error } = await supabaseClient.auth.getSession();
+  if (error) throw error;
+  if (!data.session?.access_token) throw new Error("Sesi login tidak tersedia.");
+  const response = await fetch(path, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${data.session.access_token}`,
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...options.headers
+    }
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `Permintaan Bridge gagal (HTTP ${response.status}).`);
+  return result;
+}
+
+async function createBridgeDevice() {
+  el.bridgeCreateDeviceButton.disabled = true;
+  el.bridgeTokenPanel.hidden = true;
+  el.bridgeSetupStatus.textContent = "Membuat token perangkat...";
+  el.bridgeSetupStatus.classList.remove("auth-message-error");
+  try {
+    const result = await bridgeApiRequest("/api/bridge/pairing", { method: "POST" });
+    el.bridgeTokenValue.value = result.token;
+    el.bridgeTokenPanel.hidden = false;
+    el.bridgeSetupStatus.textContent = "Token dibuat. Salin ke aplikasi Android sekarang; token tidak dapat ditampilkan kembali.";
+    await loadBridgeDevices();
+  } catch (error) {
+    el.bridgeSetupStatus.textContent = error.message;
+    el.bridgeSetupStatus.classList.add("auth-message-error");
+  } finally {
+    el.bridgeCreateDeviceButton.disabled = false;
+  }
+}
+
+async function copyBridgeToken() {
+  try {
+    await navigator.clipboard.writeText(el.bridgeTokenValue.value);
+    el.bridgeSetupStatus.textContent = "Token disalin. Tempelkan langsung ke aplikasi Android Bridge.";
+    el.bridgeSetupStatus.classList.remove("auth-message-error");
+  } catch (error) {
+    el.bridgeSetupStatus.textContent = `Gagal menyalin token: ${error.message}`;
+    el.bridgeSetupStatus.classList.add("auth-message-error");
+  }
+}
+
+async function loadBridgeDevices() {
+  if (!currentUser) return;
+  if (bridgeDeviceLoad?.userId === currentUser.id) return bridgeDeviceLoad.promise;
+  const load = { userId: currentUser.id, promise: null };
+  load.promise = bridgeApiRequest("/api/bridge/devices")
+    .then(({ devices }) => {
+      if (currentUser?.id === load.userId) renderBridgeDevices(devices);
+    })
+    .catch((error) => {
+      if (currentUser?.id === load.userId) {
+        el.bridgeSetupStatus.textContent = `Gagal memuat perangkat Bridge: ${error.message}`;
+        el.bridgeSetupStatus.classList.add("auth-message-error");
+      }
+    })
+    .finally(() => {
+      if (bridgeDeviceLoad === load) bridgeDeviceLoad = null;
+    });
+  bridgeDeviceLoad = load;
+  return load.promise;
+}
+
+function renderBridgeDevices(devices) {
+  el.bridgeDevices.replaceChildren();
+  if (!devices?.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "Belum ada perangkat terhubung.";
+    el.bridgeDevices.append(empty);
+    return;
+  }
+  devices.forEach((device) => {
+    const row = document.createElement("article");
+    row.className = "breakdown-item bridge-device-row";
+    const label = document.createElement("p");
+    label.textContent = `Perangkat ${device.id.slice(0, 8)} · dibuat ${new Date(device.created_at).toLocaleString("id-ID")}${device.last_used_at ? ` · terakhir aktif ${new Date(device.last_used_at).toLocaleString("id-ID")}` : ""}`;
+    const revoke = document.createElement("button");
+    revoke.type = "button";
+    revoke.className = "text-button danger";
+    revoke.dataset.bridgeDeviceAction = "revoke";
+    revoke.dataset.deviceId = device.id;
+    revoke.textContent = "Cabut";
+    row.append(label, revoke);
+    el.bridgeDevices.append(row);
+  });
+}
+
+async function handleBridgeDeviceAction(event) {
+  const button = event.target.closest("button[data-bridge-device-action]");
+  if (!button || button.dataset.bridgeDeviceAction !== "revoke") return;
+  if (!confirm("Cabut akses perangkat Bridge ini? Perangkat tidak akan dapat mengirim mutasi lagi.")) return;
+  button.disabled = true;
+  try {
+    await bridgeApiRequest(`/api/bridge/devices?id=${encodeURIComponent(button.dataset.deviceId)}`, { method: "DELETE" });
+    el.bridgeSetupStatus.textContent = "Akses perangkat berhasil dicabut.";
+    el.bridgeSetupStatus.classList.remove("auth-message-error");
+    await loadBridgeDevices();
+  } catch (error) {
+    el.bridgeSetupStatus.textContent = `Gagal mencabut perangkat: ${error.message}`;
+    el.bridgeSetupStatus.classList.add("auth-message-error");
+    button.disabled = false;
+  }
+}
+
+async function markBridgeMutationProcessed(mutationId) {
+  const { error } = await supabaseClient
+    .from("bridge_mutations")
+    .update({ status: "processed", processed_at: new Date().toISOString() })
+    .eq("id", mutationId)
+    .eq("user_id", currentUser.id)
+    .eq("status", "pending_input");
+  if (error) throw error;
+}
+
 async function readOrCreateUserState(user) {
   const { data: existing, error: readError } = await supabaseClient
     .from("app_state")
@@ -346,15 +714,14 @@ async function readOrCreateUserState(user) {
   if (readError) throw readError;
   if (existing) return existing.state;
 
-  const initialState = createInitialState();
-  const { error: insertError } = await supabaseClient
+  const { error: ensureError } = await supabaseClient
     .from("app_state")
-    .insert({
+    .upsert({
       user_id: user.id,
-      state: initialState,
+      state: createInitialState(),
       updated_at: new Date().toISOString()
-    });
-  if (insertError && insertError.code !== "23505") throw insertError;
+    }, { onConflict: "user_id", ignoreDuplicates: true });
+  if (ensureError) throw ensureError;
 
   const { data: saved, error: reloadError } = await supabaseClient
     .from("app_state")
@@ -511,7 +878,7 @@ function bindEvents() {
     const transaction = pendingTransaction;
     pendingTransaction = null;
     el.transactionConfirmDialog.close();
-    saveTransactionRecord(transaction);
+    void saveTransactionRecord(transaction);
   });
   el.transactionConfirmDialog.addEventListener("close", () => {
     pendingTransaction = null;
@@ -536,6 +903,7 @@ function bindEvents() {
     input.addEventListener("input", () => {
       el.transactionValidationMessage.hidden = true;
       formatAmountInput(input);
+      updateBridgeCustomerTotal();
       renderPreview();
     });
   });
@@ -577,6 +945,17 @@ function bindAuthEvents() {
     el.authMessage.hidden = true;
   });
   el.logoutButton.addEventListener("click", handleLogout);
+  el.bridgeCreateDeviceButton.addEventListener("click", createBridgeDevice);
+  el.bridgeCopyTokenButton.addEventListener("click", copyBridgeToken);
+  el.bridgeDevices.addEventListener("click", handleBridgeDeviceAction);
+  el.bridgeFeeInput.addEventListener("input", () => {
+    formatAmountInput(el.bridgeFeeInput);
+    if (el.typeInput.value === "Tarik Tunai" && el.transactionForm.dataset.bridgeMutationId) {
+      el.sellInput.value = el.bridgeFeeInput.value;
+    }
+    updateBridgeCustomerTotal();
+    renderPreview();
+  });
 }
 
 async function handleAuthSubmit(event) {
@@ -694,6 +1073,16 @@ function saveTransaction(event) {
   event.preventDefault();
 
   const type = el.typeInput.value;
+  const bridgeMutationId = el.transactionForm.dataset.bridgeMutationId || "";
+  const bridgeCustomerFee = bridgeMutationId ? parseAmount(el.bridgeFeeInput.value) : 0;
+  if (bridgeMutationId && (!type || el.accountInput.value !== "seabank")) {
+    showBridgeBanner("Pilih jenis transaksi dan pastikan akun yang diperiksa adalah SeaBank.", true);
+    return;
+  }
+  if (bridgeMutationId && bridgeCustomerFee > 0 && type !== "Tarik Tunai") {
+    showBridgeBanner("Pada jenis transaksi selain Tarik Tunai, fee customer harus Rp0 agar perhitungan saldo dan profit tidak keliru.", true);
+    return;
+  }
   if (type === "Gadai HP") {
     savePawnTransaction();
     return;
@@ -704,7 +1093,9 @@ function saveTransaction(event) {
   }
 
   const cost = parseAmount(el.costInput.value);
-  const sellRaw = parseAmount(el.sellInput.value);
+  const sellRaw = bridgeMutationId && type === "Tarik Tunai"
+    ? bridgeCustomerFee
+    : parseAmount(el.sellInput.value);
   const isTopUpTransaction = isTopUp(type);
   const isDanaTopUp = type === "Top Up DANA";
   const isFeeTopUpTransaction = isFeeTopUp(type);
@@ -752,7 +1143,7 @@ function saveTransaction(event) {
         : [{ accountId: selectedAccountId, amount: -cost }, { accountId: selectedAccountId, amount: sellRaw }];
 
   const transaction = {
-    id: el.transactionId.value || crypto.randomUUID(),
+    id: el.transactionId.value || createTransactionId(),
     type,
     date: el.dateInput.value,
     description: el.descriptionInput.value.trim(),
@@ -763,6 +1154,12 @@ function saveTransaction(event) {
       providerFee,
       customerFee,
       providerFeeLabel: isDanaTopUp ? "Admin DANA" : "Admin GoPay"
+    } : {}),
+    ...(bridgeMutationId ? {
+      bridgeMutationId,
+      bridgeDirection: el.transactionForm.dataset.bridgeDirection,
+      bridgeCustomerFee,
+      bridgeNeedsReview: el.transactionForm.dataset.bridgeNeedsReview === "true"
     } : {}),
     expense: isExpense,
     accountId: selectedAccountId,
@@ -776,10 +1173,21 @@ function saveTransaction(event) {
   confirmTransactionBeforeSave(transaction);
 }
 
+function getBridgeTransactionData() {
+  const mutationId = el.transactionForm.dataset.bridgeMutationId || "";
+  if (!mutationId) return {};
+  return {
+    bridgeMutationId: mutationId,
+    bridgeDirection: el.transactionForm.dataset.bridgeDirection,
+    bridgeCustomerFee: parseAmount(el.bridgeFeeInput.value),
+    bridgeNeedsReview: el.transactionForm.dataset.bridgeNeedsReview === "true"
+  };
+}
+
 function savePawnTransaction() {
   const isRedemption = el.transactionForm.dataset.pawnMode === "redeem";
   const selectedAccountId = el.accountInput.value;
-  const id = el.transactionId.value || crypto.randomUUID();
+  const id = el.transactionId.value || createTransactionId();
   const createdAt = el.transactionId.value ? getExistingCreatedAt(el.transactionId.value) : new Date().toISOString();
   let transaction;
 
@@ -806,6 +1214,7 @@ function savePawnTransaction() {
       destinationAccountId: selectedAccountId,
       movements: [{ accountId: selectedAccountId, amount: redemptionAmount }],
       accountMovements: [{ accountId: selectedAccountId, amount: redemptionAmount }],
+      ...getBridgeTransactionData(),
       createdAt
     };
   } else {
@@ -824,6 +1233,7 @@ function savePawnTransaction() {
       destinationAccountId: null,
       movements: [{ accountId: selectedAccountId, amount: -cost }],
       accountMovements: [{ accountId: selectedAccountId, amount: -cost }],
+      ...getBridgeTransactionData(),
       createdAt
     };
   }
@@ -836,7 +1246,7 @@ function saveHpTransaction() {
   const sell = parseAmount(el.sellInput.value);
   const accountId = el.accountInput.value;
   const transaction = {
-    id: el.transactionId.value || crypto.randomUUID(),
+    id: el.transactionId.value || createTransactionId(),
     type,
     date: el.dateInput.value,
     description: el.descriptionInput.value.trim(),
@@ -853,6 +1263,7 @@ function saveHpTransaction() {
     accountMovements: accountId === "cash"
       ? [{ accountId, amount: sell }]
       : [{ accountId, amount: -cost }, { accountId, amount: sell }],
+    ...getBridgeTransactionData(),
     createdAt: el.transactionId.value ? getExistingCreatedAt(el.transactionId.value) : new Date().toISOString()
   };
   confirmTransactionBeforeSave(transaction);
@@ -1026,6 +1437,14 @@ function confirmTransactionBeforeSave(transaction) {
     bankItem.textContent = `Total bank berkurang: ${money((Number(transaction.cost) || 0) + providerFee)}`;
     el.confirmTransactionMoneyFlow.append(bankItem);
   }
+  if (transaction.bridgeMutationId) {
+    const bridgeItem = document.createElement("li");
+    bridgeItem.textContent = `Mutasi SeaBank ${transaction.bridgeDirection || "Perlu Review"}: periksa ulang, notifikasi bukan bukti final mutasi bank.`;
+    el.confirmTransactionMoneyFlow.append(bridgeItem);
+    const feeItem = document.createElement("li");
+    feeItem.textContent = `Fee customer: ${money(transaction.bridgeCustomerFee || 0)} · Total pembayaran: ${money((Number(transaction.cost) || 0) + (Number(transaction.bridgeCustomerFee) || 0))}`;
+    el.confirmTransactionMoneyFlow.append(feeItem);
+  }
   el.confirmTransactionWarning.textContent = warning?.message || "";
   el.confirmTransactionWarning.hidden = !warning;
   el.confirmTransactionWarning.classList.toggle("transaction-warning-negative", warning?.type === "negative");
@@ -1037,17 +1456,52 @@ function confirmTransactionBeforeSave(transaction) {
 }
 
 async function saveTransactionRecord(transaction) {
-  const index = state.transactions.findIndex((item) => item.id === transaction.id);
-  if (index >= 0) {
-    state.transactions[index] = transaction;
-  } else {
-    state.transactions.push(transaction);
-  }
+  const bridgeMutationId = transaction.bridgeMutationId || "";
+  el.acceptTransactionConfirm.disabled = true;
+  try {
+    const index = state.transactions.findIndex((item) => item.id === transaction.id);
+    if (index >= 0) {
+      state.transactions[index] = transaction;
+    } else {
+      state.transactions.push(transaction);
+    }
 
-  await saveState();
-  resetForm();
-  navigate("dashboard");
-  render();
+    if (bridgeMutationId) {
+      state.processedBridgeMutationIds ||= [];
+      if (!state.processedBridgeMutationIds.includes(bridgeMutationId)) {
+        state.processedBridgeMutationIds.push(bridgeMutationId);
+      }
+      el.transactionId.value = transaction.id;
+    }
+    addPendingTransaction(currentUser.id, transaction);
+    const saved = await saveState();
+    el.acceptTransactionConfirm.disabled = false;
+    if (!saved) {
+      render();
+      alert("Transaksi belum tersimpan ke Supabase. Data disimpan sementara di perangkat ini. Gunakan tombol Coba Simpan Lagi pada status sinkronisasi.");
+      return;
+    }
+    removePendingTransaction(currentUser.id, transaction.id);
+    if (saved && bridgeMutationId) {
+      try {
+        await markBridgeMutationProcessed(bridgeMutationId);
+      } catch (error) {
+        setSyncStatus(`Transaksi tersimpan, tetapi status mutasi Bridge belum diperbarui: ${error.message}`, true);
+        el.retrySaveButton.hidden = true;
+      }
+      clearBridgeQuery();
+    }
+    resetForm();
+    navigate("dashboard");
+    render();
+  } catch (error) {
+    el.acceptTransactionConfirm.disabled = false;
+    console.error("Gagal menyimpan transaksi.", error);
+    setSyncStatus(`Gagal menyimpan transaksi: ${error.message || "Browser gagal memproses data."}`, true);
+    el.retrySaveButton.hidden = false;
+    render();
+    alert("Transaksi belum berhasil disimpan ke Supabase. Jangan tutup halaman sampai status sinkronisasi berhasil.");
+  }
 }
 
 function openAccountBalanceDialog(event) {
@@ -1153,6 +1607,14 @@ function getEditableSellValue(transaction) {
 
 function resetForm() {
   el.transactionForm.reset();
+  [...el.typeInput.options].find((option) => option.value === "")?.remove();
+  el.transactionForm.dataset.bridgeMutationId = "";
+  el.transactionForm.dataset.bridgeDirection = "";
+  el.transactionForm.dataset.bridgeNeedsReview = "false";
+  el.transactionForm.dataset.bridgeConfiguredType = "";
+  el.bridgeBanner.hidden = true;
+  el.bridgeFeeField.hidden = true;
+  el.bridgeFeeInput.value = "";
   el.transactionForm.dataset.fixedType = "false";
   el.transactionForm.dataset.configuredType = el.typeInput.value;
   el.transactionForm.dataset.pawnMode = "new";
@@ -1213,6 +1675,11 @@ function configureTopUpFeeForType(type) {
 
 function updateTransactionFormLabels() {
   const type = el.typeInput.value;
+  const previousBridgeType = el.transactionForm.dataset.bridgeConfiguredType || "";
+  if (el.transactionForm.dataset.bridgeMutationId && previousBridgeType === "Tarik Tunai" && type !== "Tarik Tunai") {
+    el.sellInput.value = "";
+  }
+  if (el.transactionForm.dataset.bridgeMutationId) el.transactionForm.dataset.bridgeConfiguredType = type;
   configureTopUpFeeForType(type);
   refreshTransactionAccountOptions();
   const isHpService = isHpServiceType(type);
@@ -1225,7 +1692,8 @@ function updateTransactionFormLabels() {
   const isBankTransfer = type === "Transfer Bank";
   const isPawn = type === "Gadai HP";
   const isPawnRedemption = isPawn && el.transactionForm.dataset.pawnMode === "redeem";
-  const hideSell = isExpense || isCashDeposit || isCapitalInjection || isPawn;
+  const isBridgeTarikTunai = Boolean(el.transactionForm.dataset.bridgeMutationId) && isCashWithdraw;
+  const hideSell = isExpense || isCashDeposit || isCapitalInjection || isPawn || isBridgeTarikTunai;
   if (!el.transactionId.value) {
     el.formTitle.textContent = isCashDeposit || isBankTransfer ? "Transaksi Bank" : isHpService ? "Transaksi HP & Service" : "Tambah Transaksi";
   }
@@ -1265,8 +1733,11 @@ function updateTransactionFormLabels() {
   const sellLabel = el.sellInput.closest("label");
   sellLabel.hidden = hideSell;
   el.sellInput.disabled = hideSell;
-  el.sellInput.required = isCashWithdraw || isFeeTopUpTransaction;
+  el.sellInput.required = (isCashWithdraw || isFeeTopUpTransaction) && !isBridgeTarikTunai;
   if (hideSell) el.sellInput.value = "";
+  el.bridgeFeeField.hidden = !el.transactionForm.dataset.bridgeMutationId;
+  if (isBridgeTarikTunai) el.sellInput.value = el.bridgeFeeInput.value;
+  updateBridgeCustomerTotal();
   renderPreview();
 }
 
@@ -1287,10 +1758,12 @@ function renderPreview() {
   const isCashDeposit = el.typeInput.value === "Setor Tunai";
   const isCapitalInjection = el.typeInput.value === "Suntik Dana";
   const isFeeTopUpTransaction = isFeeTopUp(el.typeInput.value);
+  const bridgeTarikTunai = Boolean(el.transactionForm.dataset.bridgeMutationId) && isCashWithdraw;
+  const customerFee = bridgeTarikTunai ? parseAmount(el.bridgeFeeInput.value) : 0;
   const isPawn = el.typeInput.value === "Gadai HP";
   const outgoing = isCapitalInjection ? 0 : isFeeTopUpTransaction ? cost + getDefaultTopUpFee(el.typeInput.value) : cost;
-  const incoming = isExpense || isPawn ? 0 : isCapitalInjection || isCashDeposit ? cost : isCashWithdraw ? cost + sell : isFeeTopUpTransaction ? cost + sell : sell;
-  const profit = isExpense || isCashDeposit || isCapitalInjection || isPawn ? 0 : isCashWithdraw ? sell : isFeeTopUpTransaction ? sell : sell - cost;
+  const incoming = isExpense || isPawn ? 0 : isCapitalInjection || isCashDeposit ? cost : isCashWithdraw ? cost + (bridgeTarikTunai ? customerFee : sell) : isFeeTopUpTransaction ? cost + sell : sell;
+  const profit = isExpense || isCashDeposit || isCapitalInjection || isPawn ? 0 : isCashWithdraw ? (bridgeTarikTunai ? customerFee : sell) : isFeeTopUpTransaction ? sell : sell - cost;
   el.previewOut.textContent = money(outgoing);
   el.previewIn.textContent = money(incoming);
   el.previewProfit.textContent = money(profit);
@@ -1961,7 +2434,13 @@ async function importBackup(event) {
       accounts: imported.accounts,
       transactions: imported.transactions,
       dailyBalances: imported.dailyBalances || {},
-      dashboardNote: typeof imported.dashboardNote === "string" ? imported.dashboardNote : ""
+      dashboardNote: typeof imported.dashboardNote === "string" ? imported.dashboardNote : "",
+      processedBridgeMutationIds: [...new Set([
+        ...(state.processedBridgeMutationIds || []),
+        ...(Array.isArray(imported.processedBridgeMutationIds)
+          ? imported.processedBridgeMutationIds.filter((id) => typeof id === "string")
+          : [])
+      ])]
     };
     ensureAccountDefaults();
     const saved = await saveState();

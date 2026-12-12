@@ -1,7 +1,7 @@
 {
   "name": "GigaPhone Finance",
   "short_name": "GigaPhone",
-  "description": "Aplikasi pencatatan transaksi counter HP berbasis localStorage.",
+  "description": "Aplikasi pencatatan transaksi counter HP tersinkronisasi dengan Supabase.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

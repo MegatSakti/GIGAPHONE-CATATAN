@@ -170,6 +170,8 @@
           <form id="transactionForm">
             <input type="hidden" id="transactionId">
 
+            <aside class="bridge-notice" id="bridgeBanner" role="status" aria-live="polite" hidden></aside>
+
             <label id="typeField">
               <span>Jenis Transaksi</span>
               <select id="typeInput" required></select>
@@ -215,6 +217,14 @@
               <span>Harga Jual / Fee</span>
               <input id="sellInput" type="text" inputmode="numeric" placeholder="0" required>
             </label>
+
+            <div class="bridge-fee-fields" id="bridgeFeeField" hidden>
+              <label>
+                <span>Biaya Admin Customer</span>
+                <input id="bridgeFeeInput" type="text" inputmode="numeric" placeholder="Kosongkan jika tidak ada">
+              </label>
+              <p>Total Pembayaran Customer: <strong id="bridgeCustomerTotal">Rp0</strong></p>
+            </div>
 
             <div class="computed-card" id="computedPreview">
               <div>
@@ -319,6 +329,22 @@
         </div>
 
         <div class="panel">
+          <h2>Android SeaBank Bridge</h2>
+          <p class="help-text">Buat token perangkat untuk memasangkan aplikasi Android. Token hanya ditampilkan setelah dibuat; masukkan langsung ke aplikasi Bridge dan jangan bagikan.</p>
+          <button class="secondary-button" id="bridgeCreateDeviceButton" type="button">Buat Token Perangkat</button>
+          <p class="auth-message" id="bridgeSetupStatus" role="status" aria-live="polite"></p>
+          <div class="bridge-token-panel" id="bridgeTokenPanel" hidden>
+            <label>
+              <span>Token perangkat (salin sekarang)</span>
+              <input id="bridgeTokenValue" type="text" readonly autocomplete="off">
+            </label>
+            <button class="secondary-button" id="bridgeCopyTokenButton" type="button">Salin Token</button>
+          </div>
+          <h3>Perangkat terhubung</h3>
+          <div class="list" id="bridgeDevices"></div>
+        </div>
+
+        <div class="panel">
           <h2>Backup Data</h2>
           <div class="backup-actions">
             <button class="primary-button" id="exportButton" type="button">Export Backup</button>
@@ -378,7 +404,7 @@
   </template>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="supabase-config.js?v=20261212-supabase-auth"></script>
-  <script src="app.js?v=20261212-supabase-auth"></script>
+  <script src="supabase-config.js?v=20261212-save-recovery"></script>
+  <script src="app.js?v=20261212-pending-transactions"></script>
 </body>
 </html>
