@@ -44,6 +44,8 @@ let saveVersion = 0;
 let hasUnsavedChanges = false;
 let authMode = "signin";
 let rolloverInterval = null;
+let ensuredUserState = null;
+let activeStateLoad = null;
 
 const rupiah = new Intl.NumberFormat("id-ID", {
   style: "currency",
@@ -253,6 +255,8 @@ async function initializeSupabase() {
         state = createInitialState();
         saveVersion += 1;
         hasUnsavedChanges = false;
+        ensuredUserState = null;
+        activeStateLoad = null;
         el.appShell.hidden = true;
         el.authScreen.hidden = false;
         el.authUserEmail.textContent = "";
@@ -275,14 +279,26 @@ async function initializeSupabase() {
   }
 }
 
-async function loadUserState(user) {
+function loadUserState(user) {
+  if (currentUser?.id === user.id && !el.appShell.hidden) return Promise.resolve();
+  if (activeStateLoad?.userId === user.id) return activeStateLoad.promise;
+
+  const load = { userId: user.id, promise: null };
+  load.promise = loadUserStateOnce(user).finally(() => {
+    if (activeStateLoad === load) activeStateLoad = null;
+  });
+  activeStateLoad = load;
+  return load.promise;
+}
+
+async function loadUserStateOnce(user) {
   el.authMessage.hidden = true;
   el.authScreen.hidden = true;
   el.appShell.hidden = true;
   setSyncStatus("Memuat data...");
 
   try {
-    const loadedState = await loadOrCreateUserState(user.id);
+    const loadedState = await ensureUserState(user);
     currentUser = user;
     state = normalizeState(loadedState);
     ensureAccountDefaults();
@@ -309,32 +325,44 @@ async function loadUserState(user) {
   }
 }
 
-async function loadOrCreateUserState(userId) {
-  const { data, error } = await supabaseClient
+function ensureUserState(user) {
+  if (ensuredUserState?.userId === user.id) return ensuredUserState.promise;
+
+  const initialization = { userId: user.id, promise: null };
+  initialization.promise = readOrCreateUserState(user).catch((error) => {
+    if (ensuredUserState === initialization) ensuredUserState = null;
+    throw error;
+  });
+  ensuredUserState = initialization;
+  return initialization.promise;
+}
+
+async function readOrCreateUserState(user) {
+  const { data: existing, error: readError } = await supabaseClient
     .from("app_state")
-    .select("state")
-    .eq("user_id", userId)
+    .select("user_id, state, updated_at")
+    .eq("user_id", user.id)
     .maybeSingle();
-  if (error) throw error;
-  if (data) return data.state;
+  if (readError) throw readError;
+  if (existing) return existing.state;
 
   const initialState = createInitialState();
-  const { data: inserted, error: insertError } = await supabaseClient
+  const { error: insertError } = await supabaseClient
     .from("app_state")
-    .insert({ user_id: userId, state: initialState })
-    .select("state")
-    .single();
-  if (!insertError) return inserted.state;
-  if (insertError.code !== "23505") throw insertError;
+    .insert({
+      user_id: user.id,
+      state: initialState,
+      updated_at: new Date().toISOString()
+    });
+  if (insertError && insertError.code !== "23505") throw insertError;
 
-  const { data: existing, error: reloadError } = await supabaseClient
+  const { data: saved, error: reloadError } = await supabaseClient
     .from("app_state")
     .select("state")
-    .eq("user_id", userId)
-    .maybeSingle();
+    .eq("user_id", user.id)
+    .single();
   if (reloadError) throw reloadError;
-  if (!existing) throw insertError;
-  return existing.state;
+  return saved.state;
 }
 
 function ensureAccountDefaults() {
@@ -605,6 +633,8 @@ async function handleLogout() {
   currentUser = null;
   state = createInitialState();
   hasUnsavedChanges = false;
+  ensuredUserState = null;
+  activeStateLoad = null;
 }
 
 function showAuthMessage(message, isError = false) {
