@@ -21,7 +21,8 @@ notification body. Ambiguous notifications show a local “Perlu Review” notic
 ## Android pairing and build
 
 1. Open `android-bridge/` in Android Studio with JDK 17 and Android SDK 35 installed, then sync Gradle.
-2. Build the debug APK (`app:assembleDebug`) and install it on an Android device.
+2. Build the debug APK with `gradlew.bat :app:assembleDebug` on Windows or `./gradlew :app:assembleDebug`
+   on macOS/Linux. The output is `app/build/outputs/apk/debug/app-debug.apk`.
 3. Paste the one-time token from GigaPhone into GigaPhone Bridge. The token is stored using
    `EncryptedSharedPreferences` backed by Android Keystore.
 4. Grant notification permission and enable **SeaBank GigaPhone Bridge** in Android's Notification
@@ -40,4 +41,5 @@ notification body. Ambiguous notifications show a local “Perlu Review” notic
 - Verify incoming and outgoing samples, unknown messages, action navigation, fee entry, duplicate
   delivery, offline queue/retry, and app restart on a real device before treating the Bridge as ready.
 
-This source project has not yet been built into an APK or tested on a physical Android device.
+The source project builds successfully and has passed parser unit tests. Real-device notification,
+offline, and action-button testing is still required before declaring the Bridge fully verified.
